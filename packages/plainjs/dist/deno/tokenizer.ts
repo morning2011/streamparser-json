@@ -7,6 +7,29 @@ import {
 import TokenType from "./utils/types/tokenType.ts";
 import type { ParsedTokenInfo } from "./utils/types/parsedTokenInfo.ts";
 
+// Byte length of the UTF-8 character starting with `leadByte`.
+// Invalid or continuation lead bytes fall through to 3/4 here and are
+// rejected/replaced later when the bytes are decoded.
+function utf8SequenceLength(leadByte: number): number {
+  if (leadByte >= 194 && leadByte <= 223) return 2;
+  if (leadByte <= 239) return 3;
+  return 4;
+}
+
+// Index just past the last COMPLETE multi-byte character of the run starting
+// at `start`. The run stops at the first ASCII byte, or at a character whose
+// bytes would run past the end of the buffer (a boundary split that the caller
+// carries over to the next `write`).
+function multiByteRunEnd(buffer: Uint8Array, start: number): number {
+  let j = start;
+  while (j < buffer.length && buffer[j] >= 128) {
+    const sequenceLength = utf8SequenceLength(buffer[j]);
+    if (j + sequenceLength > buffer.length) break; // split across chunk boundary
+    j += sequenceLength;
+  }
+  return j;
+}
+
 // Tokenizer States
 const enum TokenizerStates {
   START,
@@ -145,6 +168,15 @@ export default class Tokenizer {
     return this.state === TokenizerStates.ENDED;
   }
 
+  // Stash the leading bytes of a multi-byte character split across the chunk
+  // boundary; STRING_INCOMPLETE_CHAR completes it from the following chunk(s).
+  private startIncompleteChar(buffer: Uint8Array, start: number): void {
+    this.bytes_in_sequence = utf8SequenceLength(buffer[start]);
+    this.bytes_remaining = start + this.bytes_in_sequence - buffer.length;
+    this.char_split_buffer.set(buffer.subarray(start));
+    this.state = TokenizerStates.STRING_INCOMPLETE_CHAR;
+  }
+
   public write(input: Iterable<number> | string): void {
     try {
       let buffer: Uint8Array;
@@ -169,7 +201,7 @@ export default class Tokenizer {
       for (let i = 0; i < buffer.length; i += 1) {
         const n = buffer[i]; // get current byte from buffer
         switch (this.state) {
-          // @ts-ignore fall through case
+          // @ts-expect-error fall through case
           case TokenizerStates.BOM_OR_START:
             if (input instanceof Uint8Array && n === 0xef) {
               this.bom = [0xef, 0xbb, 0xbf];
@@ -207,7 +239,7 @@ export default class Tokenizer {
                 continue;
               }
             }
-          // Allow cascading
+          // eslint-disable-next-line no-fallthrough
           case TokenizerStates.START:
             this.offset += 1;
 
@@ -351,55 +383,87 @@ export default class Tokenizer {
             }
 
             if (n >= 128) {
-              // Parse multi byte (>=128) chars one at a time
-              if (n >= 194 && n <= 223) {
-                this.bytes_in_sequence = 2;
-              } else if (n <= 239) {
-                this.bytes_in_sequence = 3;
-              } else {
-                this.bytes_in_sequence = 4;
+              // Consume the whole run of complete multi-byte characters in a
+              // single appendBuf/TextDecoder call instead of one character at a
+              // time. Fast for CJK/emoji text that arrives in large runs.
+              const runEnd = multiByteRunEnd(buffer, i);
+              if (runEnd > i) {
+                this.bufferedString.appendBuf(buffer, i, runEnd);
+                // the for-loop's i += 1 lands on runEnd
+                i = runEnd - 1;
               }
-
-              if (this.bytes_in_sequence <= buffer.length - i) {
-                // if bytes needed to complete char fall outside buffer length, we have a boundary split
-                this.bufferedString.appendBuf(
-                  buffer,
-                  i,
-                  i + this.bytes_in_sequence,
-                );
-                i += this.bytes_in_sequence - 1;
-                continue;
+              // A character straddling the chunk boundary is carried over to
+              // the next chunk via STRING_INCOMPLETE_CHAR.
+              if (runEnd < buffer.length && buffer[runEnd] >= 128) {
+                this.startIncompleteChar(buffer, runEnd);
+                i = buffer.length - 1;
               }
-
-              this.bytes_remaining = i + this.bytes_in_sequence - buffer.length;
-              this.char_split_buffer.set(buffer.subarray(i));
-              i = buffer.length - 1;
-              this.state = TokenizerStates.STRING_INCOMPLETE_CHAR;
               continue;
             }
 
             if (n >= charset.SPACE) {
-              this.bufferedString.appendChar(n);
+              // Consume the contiguous run of plain ASCII bytes in one scan.
+              // It stops at a control character, a multi-byte lead byte, the
+              // closing quote or the backslash introducing an escape.
+              let j = i;
+              while (j < buffer.length) {
+                const b = buffer[j];
+                if (
+                  b < charset.SPACE ||
+                  b >= 128 ||
+                  b === charset.QUOTATION_MARK ||
+                  b === charset.REVERSE_SOLIDUS
+                ) {
+                  break;
+                }
+                j += 1;
+              }
+              // One TextDecoder call per run amortizes its fixed cost for long
+              // runs; very short runs (keys and short values dominate real
+              // JSON) stay on the per-character path. Either way the builder's
+              // incremental folding keeps repeated partial snapshots linear.
+              if (j - i >= 16) {
+                this.bufferedString.appendBuf(buffer, i, j);
+              } else {
+                for (let k = i; k < j; k += 1) {
+                  this.bufferedString.appendChar(buffer[k]);
+                }
+              }
+              // the for-loop's i += 1 lands on j, the first unconsumed byte
+              i = j - 1;
               continue;
             }
 
             break;
-          case TokenizerStates.STRING_INCOMPLETE_CHAR:
-            // check for carry over of a multi byte char split between data chunks
-            // & fill temp buffer it with start of this data chunk up to the boundary limit set in the last iteration
+          case TokenizerStates.STRING_INCOMPLETE_CHAR: {
+            // Complete a multi-byte character split across chunk boundaries.
+            // The sequence may still be missing bytes if this chunk is smaller
+            // than the number of bytes still needed (e.g. one byte at a time),
+            // so only consume what is actually available and keep waiting.
+            const available = Math.min(this.bytes_remaining, buffer.length - i);
             this.char_split_buffer.set(
-              buffer.subarray(i, i + this.bytes_remaining),
+              buffer.subarray(i, i + available),
               this.bytes_in_sequence - this.bytes_remaining,
             );
+            this.bytes_remaining -= available;
+
+            if (this.bytes_remaining > 0) {
+              i = buffer.length - 1;
+              continue;
+            }
+
             this.bufferedString.appendBuf(
               this.char_split_buffer,
               0,
               this.bytes_in_sequence,
             );
-            i = this.bytes_remaining - 1;
+            // the for-loop's i += 1 lands on the first byte after the sequence
+            i += available - 1;
             this.state = TokenizerStates.STRING_DEFAULT;
             continue;
+          }
           case TokenizerStates.STRING_AFTER_BACKSLASH:
+            // eslint-disable-next-line no-case-declarations
             const controlChar = escapedSequences[n];
             if (controlChar) {
               this.bufferedString.appendChar(controlChar);
@@ -559,14 +623,14 @@ export default class Tokenizer {
             this.state = TokenizerStates.START;
             this.emitNumber();
             continue;
-          // @ts-ignore fall through case
+          // @ts-expect-error fall through case
           case TokenizerStates.NUMBER_AFTER_E:
             if (n === charset.PLUS_SIGN || n === charset.HYPHEN_MINUS) {
               this.bufferedNumber.appendChar(n);
               this.state = TokenizerStates.NUMBER_AFTER_E_AND_SIGN;
               continue;
             }
-          // Allow cascading
+          // eslint-disable-next-line no-fallthrough
           case TokenizerStates.NUMBER_AFTER_E_AND_SIGN:
             if (n >= charset.DIGIT_ZERO && n <= charset.DIGIT_NINE) {
               this.bufferedNumber.appendChar(n);
@@ -772,7 +836,7 @@ export default class Tokenizer {
                 offset: this.offset,
                 partial: true,
               });
-            } catch (err: unknown) {
+            } catch {
               // Number couldn't be parsed. Do nothing.
             }
         }

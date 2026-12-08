@@ -11,7 +11,7 @@ import {
   writeFileSync,
 } from "fs";
 
-import pkgInfo from "./package.json" assert { type: "json" };
+const pkgInfo = JSON.parse(readFileSync("./package.json", "utf8"));
 
 const denoXURL = `https://deno.land/x/streamparser_json@v${pkgInfo.version}`;
 
