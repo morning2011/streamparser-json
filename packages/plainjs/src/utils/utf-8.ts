@@ -111,3 +111,21 @@ export const escapedSequences: { [key: number]: number } = {
   [charset.LATIN_SMALL_LETTER_R]: charset.CARRIAGE_RETURN,
   [charset.LATIN_SMALL_LETTER_T]: charset.TAB,
 };
+
+// JSON insignificant whitespace: space, newline, carriage return and tab.
+// Implemented without allocating an intermediate array so it stays cheap when
+// it runs on every separator token of a large stream.
+export function isWhitespaceString(value: string): boolean {
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i);
+    if (
+      code !== charset.SPACE &&
+      code !== charset.NEWLINE &&
+      code !== charset.CARRIAGE_RETURN &&
+      code !== charset.TAB
+    ) {
+      return false;
+    }
+  }
+  return true;
+}

@@ -77,10 +77,14 @@ describe("callback", () => {
     };
     p.onError = (err) =>
       expect(err.message).toEqual(
-        'Unexpected "t" at position "2" in state ENDED',
+        'Unexpected "t" at position "0" in state ENDED',
       );
 
-    p.write('""test""');
+    // Once the parser has ended, any further write must surface the parse
+    // error through the onError callback instead of being silently dropped.
+    p.write('"test"');
+    p.end();
+    p.write("t");
   });
 
   test("should handle errors on callbacks using the onError callback if set", () => {
@@ -113,6 +117,9 @@ describe("callback", () => {
     p.onEnd = () => done();
 
     p.write('"test"');
+    // The onEnd callback fires when the upstream explicitly ends processing,
+    // not as soon as the root value is parsed.
+    p.end();
   });
 
   test("should use default onEnd callback if none set up", () => {

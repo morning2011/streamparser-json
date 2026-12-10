@@ -1,4 +1,4 @@
-import { charset } from "./utils/utf-8.ts";
+import { isWhitespaceString } from "./utils/utf-8.ts";
 import TokenType from "./utils/types/tokenType.ts";
 import type {
   JsonPrimitive,
@@ -23,12 +23,25 @@ const enum TokenParserState {
   ENDED,
   ERROR,
   SEPARATOR,
+  // The root value has been fully parsed but the upstream hasn't ended yet.
+  // Further chunks are still accepted: whitespace is ignored while any other
+  // token raises the same error that a single write would produce. Unlike
+  // ENDED, this state doesn't trigger the onEnd lifecycle callback, so stream
+  // adapters don't close themselves before the upstream does.
+  ROOT_ENDED,
 }
 
 function TokenParserStateToString(state: TokenParserState): string {
-  return ["VALUE", "KEY", "COLON", "COMMA", "ENDED", "ERROR", "SEPARATOR"][
-    state
-  ];
+  return [
+    "VALUE",
+    "KEY",
+    "COLON",
+    "COMMA",
+    "ENDED",
+    "ERROR",
+    "SEPARATOR",
+    "ROOT_ENDED",
+  ][state];
 }
 
 export interface TokenParserOptions {
@@ -159,7 +172,10 @@ export default class TokenParser {
       if (this.separator) {
         this.state = TokenParserState.SEPARATOR;
       } else if (this.separator === undefined) {
-        this.end();
+        // The root value is complete but the upstream may still send more
+        // chunks (e.g. trailing whitespace). Stay in a non-terminal state
+        // until the upstream explicitly ends the processing.
+        this.state = TokenParserState.ROOT_ENDED;
       }
       // else if separator === '', expect next JSON object.
     }
@@ -201,6 +217,24 @@ export default class TokenParser {
       if (partial) {
         this.emitPartial(value);
         return;
+      }
+
+      if (this.state === TokenParserState.ROOT_ENDED) {
+        // The root value is already parsed. Only trailing whitespace is
+        // allowed; anything else is an error identical to parsing the whole
+        // input in a single write.
+        if (
+          token === TokenType.SEPARATOR &&
+          isWhitespaceString(value as string)
+        ) {
+          return;
+        }
+
+        throw new TokenParserError(
+          `Unexpected ${TokenType[token]} (${JSON.stringify(
+            value,
+          )}) in state ${TokenParserStateToString(this.state)}`,
+        );
       }
 
       if (this.state === TokenParserState.VALUE) {
@@ -330,15 +364,7 @@ export default class TokenParser {
       if (
         token === TokenType.SEPARATOR &&
         this.state !== TokenParserState.SEPARATOR &&
-        Array.from(value as string)
-          .map((n) => n.charCodeAt(0))
-          .every(
-            (n) =>
-              n === charset.SPACE ||
-              n === charset.NEWLINE ||
-              n === charset.CARRIAGE_RETURN ||
-              n === charset.TAB,
-          )
+        isWhitespaceString(value as string)
       ) {
         // whitespace
         return;
@@ -363,9 +389,15 @@ export default class TokenParser {
   }
 
   public end(): void {
+    if (this.state === TokenParserState.ENDED) {
+      // Ending is a lifecycle event that only happens once.
+      return;
+    }
+
     if (
       (this.state !== TokenParserState.VALUE &&
-        this.state !== TokenParserState.SEPARATOR) ||
+        this.state !== TokenParserState.SEPARATOR &&
+        this.state !== TokenParserState.ROOT_ENDED) ||
       this.stack.length > 0
     ) {
       this.error(

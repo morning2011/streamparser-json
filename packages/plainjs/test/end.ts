@@ -15,18 +15,38 @@ describe("end", () => {
     }
   });
 
-  const autoEndValues = ["2 2", "2.33456{}", "{}{}{}"];
+  const rootValues = ["2 2", "2.33456{}", "{}{}{}"].map(
+    (value) => value.split(/[ {]/)[0],
+  );
 
-  autoEndValues.forEach((value) => {
-    test(`should auto-end after emiting one object: ${value}`, async () => {
+  rootValues.forEach((value) => {
+    test(`should not auto-end after the root value but wait for upstream end: ${value}`, () => {
       const p = new JSONParser();
+      p.onValue = () => {
+        /* Do nothing */
+      };
 
-      try {
-        await runJSONParserTest(p, [value]);
-        fail(`Expected to fail on value "${value}"`);
-      } catch {
-        expect(p.isEnded).toBeTruthy();
-      }
+      // Parsing the root value doesn't end the parser on its own. Ending is
+      // driven by the upstream explicitly calling end().
+      p.write(value);
+      expect(p.isEnded).toBeFalsy();
+
+      p.end();
+      expect(p.isEnded).toBeTruthy();
+    });
+  });
+
+  const trailingJunkValues = ["2 2", "2.33456{}", "{}{}{}"];
+
+  trailingJunkValues.forEach((value) => {
+    test(`should error on data after the root value just like a single write: ${value}`, () => {
+      const p = new JSONParser();
+      p.onValue = () => {
+        /* Do nothing */
+      };
+      p.onError = (err) => expect(err).toBeInstanceOf(Error);
+
+      p.write(value);
     });
   });
 

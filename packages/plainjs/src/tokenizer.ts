@@ -805,6 +805,13 @@ export default class Tokenizer {
   }
 
   public end(): void {
+    // The tokenizer might have already ended (e.g. when the root value was
+    // fully parsed and only trailing data arrived afterwards). Ending again
+    // must be a no-op so that chunked input behaves like a single write.
+    if (this.state === TokenizerStates.ENDED) {
+      return;
+    }
+
     switch (this.state) {
       case TokenizerStates.NUMBER_AFTER_INITIAL_ZERO:
       case TokenizerStates.NUMBER_AFTER_INITIAL_NON_ZERO:
